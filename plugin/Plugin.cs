@@ -11,7 +11,7 @@ namespace BdxQol
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "finix.bd2.bdxqol";
-        public const string Version = "0.5.1";
+        public const string Version = "0.6.0";
 
         internal static ManualLogSource Log;
         internal static Harmony Harmony;
@@ -21,7 +21,6 @@ namespace BdxQol
             Log = Logger;
             Harmony = new Harmony(Guid);
             LiveReload.Init(Config);
-            ReloadHud.Init(Config);
             Diag.Init(Config);
             AssetDump.Init(Config);
             Log.LogInfo($"BDX QoL {Version} loaded");
@@ -32,7 +31,6 @@ namespace BdxQol
             LiveReload.Tick();
             Diag.Tick();
             AssetDump.Tick();
-            ReloadHud.Tick();
         }
 
         void OnDestroy() => Harmony?.UnpatchSelf();

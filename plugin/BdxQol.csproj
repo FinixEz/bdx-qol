@@ -30,7 +30,6 @@
     <Reference Include="Assembly-CSharp"><HintPath>$(Managed)\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="spine-unity"><HintPath>$(Managed)\spine-unity.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="spine-csharp"><HintPath>$(Managed)\spine-csharp.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="LeTai.TranslucentImage"><HintPath>$(Managed)\LeTai.TranslucentImage.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UniTask"><HintPath>$(Managed)\UniTask.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="lynesth.bd2.browndustx" Publicize="true"><HintPath>$(BdxDll)</HintPath><Private>false</Private></Reference>
   </ItemGroup>

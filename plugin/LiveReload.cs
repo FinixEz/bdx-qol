@@ -19,17 +19,20 @@ using SpineAnimationState = Spine.AnimationState;
 
 namespace BdxQol
 {
-    // Live mod reload QoL. BDX already watches BrownDustX/mods and reloads changed folders, but:
-    //  1. every reload pops a blocking "Reloading mods. Please wait..." modal plus a fixed 1 s wait;
-    //  2. a folder that appears by rename (bd2mm syncs into ".name.partial" then renames) is recorded as its
-    //     PARENT dir, and the incremental rescan only re-adds recorded folders, so new mods were picked up only
-    //     if some later file event (e.g. Defender scanning) happened to touch them;
-    //  3. BDX swaps spine data only when a skeleton initializes, so whatever is on screen keeps the old mod
-    //     (and a removed mod stays until the asset is unloaded, since BDX never keeps the originals).
-    // This file fixes all three without touching BDX itself.
+    // Live mod reload QoL, one thing only: characters already on screen pick up a mod change right away.
+    // BDX watches BrownDustX/mods and reloads changed folders itself (new, renamed and deleted folders included),
+    // with its "Reloading mods" popup, which stays: it is there on purpose so nothing is clicked mid-reload.
+    // What BDX leaves to the game: spine data is swapped only when a skeleton initializes, so whatever is on
+    // screen keeps the old mod until the game unloads it (browse a few characters, or switch cassette).
+    // After BDX's reload finishes, this rebuilds the on-screen users of a changed asset.
+    //
+    // Removing a mod needs the game's original data back. BDX overwrites the references and keeps nothing, and
+    // the game frees unused assets quickly, so the originals are held here (strongly, see `held`) while a mod is
+    // applied, and checked before use. If they are gone anyway, the character is left alone: it updates the
+    // normal way (an earlier version restored freed data and the character vanished, e.g. Blade's cutscene).
     internal static class LiveReload
     {
-        static ConfigEntry<bool> silentReload, fixFolderEvents, refreshActive;
+        static ConfigEntry<bool> refreshActive;
 
         // Per SkeletonDataAsset: the game's original data (captured before BDX first overwrites it) and the mod
         // folder currently applied to it (null = original).
@@ -42,29 +45,20 @@ namespace BdxQol
         }
         static readonly ConditionalWeakTable<SkeletonDataAsset, AssetState> states = new ConditionalWeakTable<SkeletonDataAsset, AssetState>();
         static readonly List<WeakReference<SkeletonDataAsset>> tracked = new List<WeakReference<SkeletonDataAsset>>();
+        // Strong references to the originals of assets that currently have a mod applied. ConditionalWeakTable
+        // values are only held by dependent handles, which Unity's unused-asset scan does not follow, so without
+        // this the game unloaded them and a later restore pointed the skeleton at destroyed data.
+        static readonly Dictionary<AssetState, WeakReference<SkeletonDataAsset>> held = new Dictionary<AssetState, WeakReference<SkeletonDataAsset>>();
 
-        static bool silentPending;
         static bool wasRunning;
         static bool refreshing;
 
         internal static void Init(ConfigFile cfg)
         {
             const string sec = "Live Reload";
-            silentReload = cfg.Bind(sec, "Silent reload", true, "Hide BDX's blocking \"Reloading mods. Please wait...\" popup (and its 1 s wait) when mods change while the game runs. Error/conflict popups still show.");
-            fixFolderEvents = cfg.Bind(sec, "Detect renamed/new mod folders", true, "Make BDX rescan a mod folder that appears by rename or copy (how bd2mm syncs), not only folders whose files change.");
             refreshActive = cfg.Bind(sec, "Refresh on-screen characters", true, "After a live reload, rebuild characters/scenes currently on screen whose mod was added, changed or removed, keeping the current animation.");
 
             var h = Plugin.Harmony;
-            Try("watcher folder fix", () => h.Patch(AccessTools.Method(typeof(Bdx), nameof(Bdx.StartGetModsCoroutine)),
-                prefix: new HarmonyMethod(typeof(LiveReload), nameof(StartGetModsPrefix))));
-            Try("silent reload modal", () => h.Patch(AccessTools.Method(typeof(Modal), nameof(Modal.Show),
-                    new[] { typeof(string), typeof(string), typeof(Action), typeof(string), typeof(Texture2D), typeof(TextAnchor), typeof(float?) }),
-                prefix: new HarmonyMethod(typeof(LiveReload), nameof(ModalShowPrefix))));
-            Try("silent reload delay", () =>
-            {
-                var sm = AccessTools.FirstInner(typeof(ModManager), t => t.Name.StartsWith("<GetMods>"));
-                h.Patch(AccessTools.Method(sm, "MoveNext"), transpiler: new HarmonyMethod(typeof(LiveReload), nameof(GetModsTranspiler)));
-            });
             Try("spine data tracking", () => h.Patch(AccessTools.Method(typeof(SpineReplacer), nameof(SpineReplacer.ReplaceSpineData)),
                 prefix: new HarmonyMethod(typeof(LiveReload), nameof(ReplaceSpineDataPrefix)),
                 postfix: new HarmonyMethod(typeof(LiveReload), nameof(ReplaceSpineDataPostfix))));
@@ -104,75 +98,7 @@ namespace BdxQol
             catch (Exception e) { Plugin.Log.LogError($"[LiveReload] patch '{what}' failed: {e}"); }
         }
 
-        // ---------- 2. watcher: record the folder itself, not just its parent ----------
-
-        static void StartGetModsPrefix(bool fromWatcher, FileSystemEventArgs e)
-        {
-            if (fromWatcher && !SpineModConverter.IsRunning) ReloadHud.SignalDetect();
-            if (!fromWatcher || e == null || !fixFolderEvents.Value) return;
-            try
-            {
-                lock (Bdx.WatcherModifiedDirectories)
-                {
-                    if (!string.IsNullOrEmpty(e.FullPath) && (e.ChangeType == WatcherChangeTypes.Deleted || Directory.Exists(e.FullPath)))
-                        Bdx.WatcherModifiedDirectories.Add(e.FullPath);
-                    if (e is RenamedEventArgs r && !string.IsNullOrEmpty(r.OldFullPath))
-                        Bdx.WatcherModifiedDirectories.Add(r.OldFullPath);
-                }
-            }
-            catch { }
-        }
-
-        // ---------- 1. silent reload ----------
-
-        static bool ModalShowPrefix(string msg, ref Modal __result)
-        {
-            if (msg == null) return true;
-            foreach (var pair in ModManager.LoadingModsMessage.Values)
-            {
-                if (pair.Length > 1 && pair[1] == msg)
-                {
-                    ReloadHud.Loading(CountModFolders(ModManager.ModifiedDirectories));
-                    if (!silentReload.Value) return true;
-                    // GetMods only calls Close() on it. An inactive object never runs Awake/OnGUI, so nothing is drawn
-                    // and the UI blocker is never set.
-                    var go = new GameObject("BDXQoL-SilentReload");
-                    go.SetActive(false);
-                    __result = go.AddComponent<Modal>();
-                    silentPending = true;
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        // GetMods does `yield return new WaitForSecondsRealtime(1f)` right after showing the modal (to let it draw).
-        static IEnumerable<CodeInstruction> GetModsTranspiler(IEnumerable<CodeInstruction> instructions)
-        {
-            var list = instructions.ToList();
-            var ctor = AccessTools.Constructor(typeof(WaitForSecondsRealtime), new[] { typeof(float) });
-            int hits = 0;
-            for (int i = 0; i + 1 < list.Count; i++)
-            {
-                if (list[i].opcode == OpCodes.Ldc_R4 && list[i].operand is float f && f == 1f
-                    && list[i + 1].opcode == OpCodes.Newobj && Equals(list[i + 1].operand, ctor))
-                {
-                    list[i] = new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(LiveReload), nameof(ModalDelay))).MoveLabelsFrom(list[i]);
-                    hits++;
-                }
-            }
-            if (hits != 1) Plugin.Log.LogWarning($"[LiveReload] GetMods 1s wait: expected 1 match, got {hits}");
-            return list;
-        }
-
-        static float ModalDelay()
-        {
-            if (!silentPending) return 1f;
-            silentPending = false;
-            return 0f;
-        }
-
-        // ---------- 3. refresh what is on screen ----------
+        // ---------- refresh what is on screen ----------
 
         static string KeyOf(SkeletonDataAsset a)
         {
@@ -201,6 +127,32 @@ namespace BdxQol
             if (skeletonDataAsset == null || !states.TryGetValue(skeletonDataAsset, out var st)) return;
             string key = KeyOf(skeletonDataAsset);
             st.applied = DesiredFolder(key) != null && ModManager.LoadedModsData.TryGetValue(key, out var md) && md != null ? DesiredFolder(key) : null;
+            Hold(skeletonDataAsset, st);
+        }
+
+        static void Hold(SkeletonDataAsset a, AssetState st)
+        {
+            lock (held)
+            {
+                if (st.applied != null) held[st] = new WeakReference<SkeletonDataAsset>(a);
+                else held.Remove(st);
+                // drop originals of assets the game has destroyed
+                foreach (var dead in held.Where(p => !p.Value.TryGetTarget(out var x) || x == null).Select(p => p.Key).ToList())
+                    held.Remove(dead);
+            }
+        }
+
+        /// The game's original data is still usable (not unloaded/destroyed).
+        static bool OriginalsAlive(AssetState st)
+        {
+            if (st.json == null || st.atlas == null || st.atlas.Length == 0) return false;
+            foreach (var atlas in st.atlas)
+            {
+                if (atlas == null) return false;
+                foreach (var m in atlas.Materials)
+                    if (m == null || m.mainTexture == null) return false;
+            }
+            return true;
         }
 
         static void Restore(SkeletonDataAsset a, AssetState st)
@@ -211,60 +163,21 @@ namespace BdxQol
             a.Clear();
             ClearAnimationRefs(a);
             st.applied = null;
+            Hold(a, st);
             refreshedOnce = true;
         }
 
-        // Mod folders loaded before this reload cycle (for the HUD's added/removed/updated summary).
-        static HashSet<string> before;
-
-        static HashSet<string> LoadedFolders() => new HashSet<string>(ModManager.LoadedMods.Values, StringComparer.OrdinalIgnoreCase);
-
         internal static void Tick()
         {
-            if (ReloadHud.ConsumeDetect())
-            {
-                if (before == null) before = LoadedFolders();
-                ReloadHud.Detected();
-            }
             bool running = Bdx.IsModCoroutineRunning;
             if (wasRunning && !running)
             {
                 // Only watcher-triggered reloads leave entries here; the startup load leaves it empty.
                 var modified = new HashSet<string>(ModManager.ModifiedDirectories, StringComparer.OrdinalIgnoreCase);
-                if (modified.Count > 0)
-                {
-                    string summary = Summary(modified);
-                    if (refreshActive.Value && !refreshing) UniTask.Void(() => Refresh(modified, summary));
-                    else ReloadHud.Done(summary);
-                }
+                if (modified.Count > 0 && refreshActive.Value && !refreshing)
+                    UniTask.Void(() => Refresh(modified));
             }
             wasRunning = running;
-        }
-
-        // Changed mod folders, without bd2mm's ".x.partial" temp dirs and without parents of other entries.
-        static readonly char[] Seps = { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
-
-        static int CountModFolders(IEnumerable<string> dirs)
-        {
-            var list = dirs.Where(d => !Path.GetFileName(d.TrimEnd(Seps)).StartsWith(".")).ToList();
-            return list.Count(d => !list.Any(o => o.Length > d.Length && o.StartsWith(d.TrimEnd(Seps) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)));
-        }
-
-        static string Summary(HashSet<string> modified)
-        {
-            var after = LoadedFolders();
-            var old = before ?? after;
-            before = null;
-            var added = after.Where(f => !old.Contains(f)).ToList();
-            var removed = old.Where(f => !after.Contains(f)).ToList();
-            int updated = after.Count(f => old.Contains(f) && Touched(f, modified));
-            if (added.Count == 1 && removed.Count <= 1 && updated == 0) return (removed.Count == 1 ? "Swapped to " : "Added ") + ReloadHud.ModName(added[0]);
-            if (added.Count == 0 && removed.Count == 1 && updated == 0) return "Removed " + ReloadHud.ModName(removed[0]);
-            var parts = new List<string>();
-            if (added.Count > 0) parts.Add($"+{added.Count} added");
-            if (removed.Count > 0) parts.Add($"−{removed.Count} removed");
-            if (updated > 0) parts.Add($"{updated} updated");
-            return parts.Count > 0 ? string.Join(" · ", parts) : "No mod changes";
         }
 
         static bool Touched(string folder, HashSet<string> modified)
@@ -277,7 +190,7 @@ namespace BdxQol
             return false;
         }
 
-        static async UniTaskVoid Refresh(HashSet<string> modified, string summary)
+        static async UniTaskVoid Refresh(HashSet<string> modified)
         {
             refreshing = true;
             try
@@ -295,7 +208,7 @@ namespace BdxQol
                             changed.Add((a, st, key, want));
                     }
                 }
-                if (changed.Count == 0) { ReloadHud.Done(summary); return; }
+                if (changed.Count == 0) return;
 
                 // Scene components using those assets, INCLUDING inactive ones: a cutscene holds several skeletons
                 // on one asset (cut_A, cut_B, loop) and only the current part is active. An inactive one that
@@ -307,13 +220,21 @@ namespace BdxQol
                 foreach (var r in Resources.FindObjectsOfTypeAll<SkeletonRenderer>())
                     if (r != null && r.gameObject.scene.IsValid()) AddUser(users, r.skeletonDataAsset, r);
 
-                int onScreen = changed.Count(c => users.ContainsKey(c.asset)), done = 0;
+                int done = 0, skipped = 0;
                 foreach (var (asset, st, key, want) in changed)
                 {
+                    // Without the game's original data we cannot rebuild it correctly (a removed mod would leave
+                    // a skeleton on destroyed data = invisible). Leave it: the game reloads it the normal way.
+                    if (!OriginalsAlive(st))
+                    {
+                        skipped++;
+                        Plugin.Log.LogInfo($"[LiveReload] {asset.name}: original data already unloaded, leaving it to the game (browse other characters or switch cassette)");
+                        continue;
+                    }
                     // Back to the game's data; an asset not on screen gets the new mod from BDX on its next load.
                     Restore(asset, st);
                     if (!users.TryGetValue(asset, out var comps)) continue;
-                    ReloadHud.Applying(want, ++done, onScreen);
+                    done++;
                     if (want != null && SpineReplacer.PrepareModsData(key, out var task, out var modName))
                         await SpineReplacer.ApplyWhenReady(key, modName, task); // decodes textures off the main thread
                     if (Bdx.IsModCoroutineRunning) return; // another reload started; its own refresh will redo this
@@ -321,6 +242,7 @@ namespace BdxQol
                     // owner BDX would see, preferring a non-FX user so the mod lands if any real user exists.
                     var owner = comps.FirstOrDefault(x => x != null && !x.name.Contains("_FX_")) ?? comps.FirstOrDefault(x => x != null);
                     SpineReplacer.ReplaceSpineData(asset, owner != null ? owner.gameObject : null);
+                    Hold(asset, st);
                     asset.Clear();
                     int refs = ClearAnimationRefs(asset);
                     int active = 0, inactive = 0;
@@ -334,9 +256,9 @@ namespace BdxQol
                     }
                     Plugin.Log.LogInfo($"[LiveReload] refreshed {asset.name} ({active} active, {inactive} inactive, {refs} anim refs: {string.Join(", ", comps.Where(x => x != null).Select(x => x.name).Distinct())}) -> {(st.applied == null ? "original" : ModManager.GetShortPath(st.applied))}");
                 }
-                ReloadHud.Done(done > 0 ? $"{summary} · {done} on screen" : summary);
+                Plugin.Log.LogInfo($"[LiveReload] refreshed {done} on screen, {skipped} left to the game");
             }
-            catch (Exception e) { Plugin.Log.LogError($"[LiveReload] refresh failed: {e}"); ReloadHud.Failed("Refresh error, see LogOutput.log"); }
+            catch (Exception e) { Plugin.Log.LogError($"[LiveReload] refresh failed: {e}"); }
             finally { refreshing = false; }
         }
 
