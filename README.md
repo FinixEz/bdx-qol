@@ -35,3 +35,8 @@ Default `GameDir` = `D:\Neowiz\Browndust2\BrownDust2_10000002`. Close the game b
 - `plugin/LiveReload.cs`: folder-event fix, silent reload, on-screen refresh, animation-reference reset
 - `plugin/ReloadHud.cs`: the status card (shapes drawn at runtime; blur through the game's LeTai TranslucentImage)
 - `plugin/Diag.cs`, `plugin/AssetDump.cs`: F9 / F11 debug dumps
+
+## License
+
+MIT, see [LICENSE](LICENSE). This covers the plugin's own code only. BrownDustX, BepInEx and the game are not part
+of this repository and keep their own terms; the plugin needs a BDX install to run.
